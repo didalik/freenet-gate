@@ -5,10 +5,21 @@
 // a gate_format::Record for each one that matches the configured asset/minimum, and appends it to
 // a local, canonically-encoded record store.
 //
-// What this does NOT do (documented, not an oversight -- see the repo README's "Known
-// limitations"): publish to a live Freenet node. Its output file is already byte-for-byte what a
-// Gate contract's `update_state` would accept as a `Delta` (same `gate_format::canonical_bytes`
-// encoding) -- wiring that up to a running node over Freenet's client API is future work.
+// Optionally (when --node-ws-url, --delegate-code-hash, and --gate-contract-id are all given),
+// each newly admitted payment is ALSO sent live to the Gate delegate (../delegate) as an
+// AdmitPayment request over Freenet's client WebSocket API, reusing freenet_gate_delegate::Request
+// directly rather than hand-rolling a second copy of its JSON shape. This is additive, not a
+// replacement: the local records.json write always happens regardless, since it is the only path
+// that has actually been run against a real endpoint (real Horizon testnet traffic) -- the
+// delegate-publishing path has not, for lack of a running freenet-core node in this environment
+// (see the README's "Known limitations"). A delegate-publish failure is logged and the poll
+// continues; the local write already gives every payment a durable, auditable record regardless.
+//
+// The exact client WebSocket URL path freenet-core expects is NOT known (the freenet-stdlib
+// client (`WebApi`) accepts any already-connected WebSocket, and its own tests connect to a
+// bare "ws://localhost:{port}/" against a throwaway mock server, which says nothing about the
+// real node's path) -- `--node-ws-url` therefore takes the operator's full URL verbatim, with
+// no default and no assumed path.
 
 use std::collections::HashSet;
 use std::fs;
@@ -18,6 +29,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use ed25519_dalek::{Signer, SigningKey};
+use freenet_gate_delegate::Request as DelegateRequestPayload;
+use freenet_stdlib::client_api::{ClientRequest, DelegateRequest, HostResponse, WebApi};
+use freenet_stdlib::prelude::*;
 use gate_format::{canonical_bytes, parse_records, record_id, Record};
 use serde::Deserialize;
 
@@ -59,6 +73,91 @@ struct Args {
     /// Seconds to sleep between polls when not running --once.
     #[arg(long, default_value_t = 10)]
     interval_secs: u64,
+
+    /// Freenet node client WebSocket URL (e.g. ws://127.0.0.1:50509/...) -- the operator's own,
+    /// verbatim; see this file's header for why there is no default. Must be given together with
+    /// --delegate-code-hash and --gate-contract-id, or not at all.
+    #[arg(long)]
+    node_ws_url: Option<String>,
+
+    /// Base58 code hash of the compiled freenet_gate_delegate.wasm, e.g. via
+    /// `DelegateCode::load_raw("freenet_gate_delegate.wasm")?.hash_str()`.
+    #[arg(long)]
+    delegate_code_hash: Option<String>,
+
+    /// The Gate contract's base58 ContractInstanceId -- also the delegate's own Parameters.
+    #[arg(long)]
+    gate_contract_id: Option<String>,
+}
+
+/// Where to reach the already-registered Gate delegate, built once at startup from
+/// --node-ws-url/--delegate-code-hash/--gate-contract-id.
+struct DelegateTarget {
+    node_ws_url: String,
+    key: DelegateKey,
+    params: Parameters<'static>,
+}
+
+fn delegate_target(
+    node_ws_url: Option<&str>,
+    delegate_code_hash: Option<&str>,
+    gate_contract_id: Option<&str>,
+) -> Result<Option<DelegateTarget>, String> {
+    match (node_ws_url, delegate_code_hash, gate_contract_id) {
+        (Some(node_ws_url), Some(code_hash), Some(gate_contract_id)) => {
+            let gate = ContractInstanceId::from_base58(gate_contract_id)
+                .map_err(|e| format!("--gate-contract-id is not valid base58: {e}"))?;
+            let params = Parameters::from(gate.as_bytes().to_vec());
+            let key = DelegateKey::from_params(code_hash, &params)
+                .map_err(|e| format!("--delegate-code-hash is not valid base58: {e}"))?;
+            Ok(Some(DelegateTarget { node_ws_url: node_ws_url.to_string(), key, params }))
+        }
+        (None, None, None) => Ok(None),
+        _ => Err(
+            "--node-ws-url, --delegate-code-hash, and --gate-contract-id must all be given together, or none of them"
+                .to_string(),
+        ),
+    }
+}
+
+fn delegate_target_from_args(args: &Args) -> Option<DelegateTarget> {
+    delegate_target(args.node_ws_url.as_deref(), args.delegate_code_hash.as_deref(), args.gate_contract_id.as_deref())
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        })
+}
+
+/// Sends one AdmitPayment request to the Gate delegate over Freenet's client WebSocket API and
+/// returns its reply. The delegate must already be registered with the node -- this does not do
+/// that (a one-time operator step, not part of the per-payment loop).
+async fn send_admit_payment(
+    target: &DelegateTarget,
+    request: &DelegateRequestPayload,
+) -> Result<freenet_gate_delegate::Response, Box<dyn std::error::Error>> {
+    let (ws_conn, _) = tokio_tungstenite::connect_async(&target.node_ws_url).await?;
+    let mut client = WebApi::start(ws_conn);
+
+    let payload = serde_json::to_vec(request)?;
+    let inbound = vec![InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(payload))];
+    client
+        .send(ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages {
+            key: target.key.clone(),
+            params: target.params.clone(),
+            inbound,
+        }))
+        .await?;
+
+    let response = client.recv().await?;
+    let HostResponse::DelegateResponse { values, .. } = response else {
+        return Err(format!("unexpected host response to DelegateOp: {response:?}").into());
+    };
+    for value in values {
+        if let OutboundDelegateMsg::ApplicationMessage(app_msg) = value {
+            return Ok(serde_json::from_slice(&app_msg.payload)?);
+        }
+    }
+    Err("delegate sent no ApplicationMessage reply".into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,7 +272,15 @@ fn fetch_payments_page(base_url: &str, account: &str, cursor: &str) -> reqwest::
 
 /// One poll: fetch everything newer than the saved cursor, sign a Record for each payment that
 /// matches the configured asset and minimum amount, and persist. Returns how many were admitted.
-fn poll_once(args: &Args, state: &State, trustee: &SigningKey) -> Result<usize, Box<dyn std::error::Error>> {
+/// When `delegate` is set, each admission is also sent live to the Gate delegate (best-effort:
+/// logged and skipped on failure, never aborting the poll -- the local write already succeeded).
+fn poll_once(
+    args: &Args,
+    state: &State,
+    trustee: &SigningKey,
+    delegate: Option<&DelegateTarget>,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<usize, Box<dyn std::error::Error>> {
     let cursor = state.load_cursor();
     let page = fetch_payments_page(&args.horizon_url, &args.collection_account, &cursor)?;
     if page.embedded.records.is_empty() {
@@ -223,6 +330,19 @@ fn poll_once(args: &Args, state: &State, trustee: &SigningKey) -> Result<usize, 
         });
         admitted += 1;
         println!("admitted {from} for tx {} ({amount})", payment.transaction_hash);
+
+        if let Some(target) = delegate {
+            let request = DelegateRequestPayload::AdmitPayment {
+                applicant_pk: from.clone(),
+                stellar_tx_hash: payment.transaction_hash.clone(),
+                amount: amount.clone(),
+                timestamp,
+            };
+            match runtime.block_on(send_admit_payment(target, &request)) {
+                Ok(response) => println!("delegate replied: {response:?}"),
+                Err(e) => eprintln!("delegate publish failed for tx {}: {e}", payment.transaction_hash),
+            }
+        }
     }
 
     state.save_records(records)?;
@@ -234,9 +354,11 @@ fn main() {
     let args = Args::parse();
     let state = State::new(&args.state_dir).expect("could not create --state-dir");
     let trustee = load_trustee_key(&args.trustee_seed_file);
+    let delegate = delegate_target_from_args(&args);
+    let runtime = tokio::runtime::Runtime::new().expect("could not start the tokio runtime");
 
     loop {
-        match poll_once(&args, &state, &trustee) {
+        match poll_once(&args, &state, &trustee, delegate.as_ref(), &runtime) {
             Ok(admitted) if admitted > 0 => println!("poll complete: {admitted} new admission(s)"),
             Ok(_) => {}
             Err(e) => eprintln!("poll failed: {e}"),
@@ -316,5 +438,130 @@ mod tests {
         let parsed: Payment = serde_json::from_str(json).expect("must deserialize without asset_type");
         assert_eq!(parsed.kind, "create_account");
         assert!(parsed.asset_type.is_none());
+    }
+
+    fn some_base58_32_bytes() -> String {
+        ContractInstanceId::new([9u8; 32]).encode()
+    }
+
+    #[test]
+    fn delegate_target_is_none_when_nothing_is_configured() {
+        assert!(delegate_target(None, None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn delegate_target_requires_all_three_flags_together() {
+        let gate_id = some_base58_32_bytes();
+        assert!(delegate_target(Some("ws://x"), None, None).is_err());
+        assert!(delegate_target(Some("ws://x"), Some(&gate_id), None).is_err());
+        assert!(delegate_target(None, Some(&gate_id), Some(&gate_id)).is_err());
+    }
+
+    #[test]
+    fn delegate_target_rejects_malformed_base58() {
+        let gate_id = some_base58_32_bytes();
+        assert!(delegate_target(Some("ws://x"), Some(&gate_id), Some("not base58 at all!")).is_err());
+        assert!(delegate_target(Some("ws://x"), Some("not base58 at all!"), Some(&gate_id)).is_err());
+    }
+
+    #[test]
+    fn delegate_target_builds_from_valid_flags() {
+        let code_hash = some_base58_32_bytes();
+        let gate_id = some_base58_32_bytes();
+        let target = delegate_target(Some("ws://127.0.0.1:1234"), Some(&code_hash), Some(&gate_id))
+            .unwrap()
+            .expect("all three flags were given");
+        assert_eq!(target.node_ws_url, "ws://127.0.0.1:1234");
+        assert_eq!(target.params.as_ref(), [9u8; 32]);
+    }
+
+    // Exercises the real wire path (bincode framing over a WebSocket, via the real `WebApi`)
+    // end to end, against a throwaway mock server -- the same technique freenet-stdlib's own
+    // `client_api::regular` tests use for the same reason: there is no running freenet-core node
+    // in this environment to test against for real, but the framing/encoding is real, not
+    // hand-waved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_admit_payment_round_trips_over_a_real_websocket() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let gate_id = some_base58_32_bytes();
+        let code_hash = some_base58_32_bytes();
+        let target = delegate_target(
+            Some(&format!("ws://127.0.0.1:{port}/")),
+            Some(&code_hash),
+            Some(&gate_id),
+        )
+        .unwrap()
+        .unwrap();
+        let expected_key = target.key.clone();
+
+        let record = Record {
+            applicant_pk: "GAPPLICANT".into(),
+            stellar_tx_hash: "txhash".into(),
+            amount: "5.0000000".into(),
+            timestamp: 1234,
+            sig: "aa".repeat(64),
+        };
+        let reply_record = record.clone();
+
+        let server = tokio::spawn(async move {
+            let (tcp_stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio_tungstenite::accept_async(tcp_stream).await.unwrap();
+
+            let msg = stream.next().await.unwrap().unwrap();
+            let Message::Binary(bytes) = msg else { panic!("expected a binary frame") };
+            let request: ClientRequest = bincode::deserialize(&bytes).unwrap();
+            let ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages { key, inbound, .. }) = request
+            else {
+                panic!("expected a DelegateOp::ApplicationMessages request")
+            };
+            assert_eq!(key, expected_key);
+            assert_eq!(inbound.len(), 1);
+            let InboundDelegateMsg::ApplicationMessage(app_msg) = &inbound[0] else {
+                panic!("expected an ApplicationMessage")
+            };
+            let sent: DelegateRequestPayload = serde_json::from_slice(&app_msg.payload).unwrap();
+            assert_eq!(
+                sent,
+                DelegateRequestPayload::AdmitPayment {
+                    applicant_pk: "GAPPLICANT".into(),
+                    stellar_tx_hash: "txhash".into(),
+                    amount: "5.0000000".into(),
+                    timestamp: 1234,
+                }
+            );
+
+            let reply_payload = serde_json::to_vec(&freenet_gate_delegate::Response::Admitted {
+                record: reply_record,
+            })
+            .unwrap();
+            // The wire type is `HostResult = Result<HostResponse, ClientError>`, not a bare
+            // `HostResponse` -- confirmed from freenet-stdlib's own client_api.rs.
+            let host_result: Result<HostResponse, freenet_stdlib::client_api::ClientError> =
+                Ok(HostResponse::DelegateResponse {
+                    key,
+                    values: vec![OutboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(
+                        reply_payload,
+                    ))],
+                });
+            let bytes = bincode::serialize(&host_result).unwrap();
+            stream.send(Message::Binary(bytes.into())).await.unwrap();
+        });
+
+        let request = DelegateRequestPayload::AdmitPayment {
+            applicant_pk: "GAPPLICANT".into(),
+            stellar_tx_hash: "txhash".into(),
+            amount: "5.0000000".into(),
+            timestamp: 1234,
+        };
+        let response = send_admit_payment(&target, &request).await.unwrap();
+        assert_eq!(response, freenet_gate_delegate::Response::Admitted { record });
+
+        server.await.unwrap();
     }
 }

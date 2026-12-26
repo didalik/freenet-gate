@@ -124,6 +124,36 @@ This has been run against real Horizon testnet traffic (a real `payment` operati
 testnet account), and the Record it signed was independently confirmed `Valid` by the real
 `GateContract::validate_state` -- not just unit-tested in isolation.
 
+### Publishing to the delegate
+
+Add three more flags and the watcher also sends each newly admitted payment, live, to an
+already-registered `GateDelegate` as an `AdmitPayment` request over Freenet's client WebSocket API
+(`freenet_stdlib::client_api::regular::WebApi`) -- in addition to, not instead of, the local
+`records.json` write above, which stays as the always-on audit trail:
+
+```sh
+cargo run -p freenet-gate-watcher -- \
+  --collection-account GCOLLECTOR... \
+  --trustee-seed-file trustee-seed.hex \
+  --node-ws-url ws://127.0.0.1:50509/... \
+  --delegate-code-hash <base58, from the compiled freenet_gate_delegate.wasm's code hash> \
+  --gate-contract-id <base58 ContractInstanceId of the deployed Gate> \
+  --once
+```
+
+All three delegate flags must be given together, or not at all. `--node-ws-url` takes the
+operator's exact URL with no default and no assumed path: `freenet-stdlib`'s own `WebApi` accepts
+any already-connected WebSocket, so it says nothing about the real path a freenet-core node's
+client API listens on, and there is no running node in this environment to confirm one against.
+A delegate publish failure is logged and the poll continues -- the local write already succeeded,
+so this is a best-effort second channel, not a replacement for it. The wire-level send/receive
+path (bincode framing over the real `WebApi`, per `freenet-stdlib`'s own documented wire format)
+is tested against a throwaway mock WebSocket server in `watcher/src/main.rs`'s test suite, the same
+technique `freenet-stdlib`'s own tests use, for the same reason: no real freenet-core node to test
+against here. This has **not** been run against a real node -- see "Known limitations". Getting
+the delegate registered with a node in the first place (`DelegateRequest::RegisterDelegate`) is a
+one-time operator step this watcher does not perform; it assumes the delegate is already installed.
+
 ## Delegate
 
 A Freenet delegate is a private, device-side WASM agent (as opposed to a contract's public,
@@ -137,11 +167,12 @@ pushes it straight into the Gate contract's live state -- no local `records.json
 **This delegate does not replace the watcher**, and can't: confirmed directly against
 `freenet-stdlib` 0.12.4's source, a delegate's only outbound capabilities are talking to
 contracts, other delegates, and the user -- there is no HTTP/network variant at all. Stellar is
-outside Freenet, so something off-network still has to poll Horizon. The intended wiring is: the
-watcher keeps polling Horizon exactly as it does today, but instead of signing a payment itself,
-it sends this delegate an `AdmitPayment` request (as a Freenet client `ApplicationMessage`, over
-the client WebSocket API) and the delegate does the signing and publishing. That client-side
-wiring is not built yet -- see "Known limitations".
+outside Freenet, so something off-network still has to poll Horizon. The watcher keeps polling
+Horizon exactly as it does on its own, but can additionally send this delegate an `AdmitPayment`
+request (as a Freenet client `ApplicationMessage`, over the client WebSocket API) and let the
+delegate do the signing and publishing instead -- see "Publishing to the delegate" under
+"Watcher" above. That send-side wiring exists now; it has not been exercised against a real
+freenet-core node -- see "Known limitations".
 
 Two requests, both JSON-encoded `ApplicationMessage` payloads (see `delegate/src/lib.rs::Request`):
 
@@ -175,10 +206,13 @@ against a real node.
 These are deliberate, documented shortcuts, not oversights -- see the `// ...` comments in each
 file for the specific rationale:
 
-- **The watcher doesn't talk to the delegate (or to any live Freenet node) yet.** It still only
-  writes `records.json` locally. The delegate can publish straight to a live Gate contract once
-  asked, but nothing yet sends it the `AdmitPayment` request over Freenet's client WebSocket API --
-  that wiring, plus building/installing the delegate on a real node, is future work.
+- **The watcher's delegate-publish path hasn't been run against a real Freenet node.** The code
+  exists (`--node-ws-url`/`--delegate-code-hash`/`--gate-contract-id`, see "Publishing to the
+  delegate" under "Watcher" above) and its wire-level send/receive is tested against a mock
+  WebSocket server, but there is no running freenet-core node in this environment to confirm the
+  real client WS URL/path, a real `DelegateKey`, or the end-to-end result against. The watcher
+  also does not register the delegate with a node (`DelegateRequest::RegisterDelegate`) -- that's
+  assumed to already be done as a separate, one-time operator step.
 - **The delegate's origin-based authorization is unverified** (no running freenet-core node
   available to confirm what a direct client connection's `origin` actually is) -- see "Delegate"
   above.

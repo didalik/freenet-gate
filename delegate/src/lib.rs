@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 const TRUSTEE_SECRET_KEY: &[u8] = b"trustee_signing_key";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Request {
     /// One-time bootstrap: store the trustee's 32-byte Ed25519 seed, hex-encoded. Refused if a
     /// trustee secret is already stored -- this delegate never overwrites a live signing key in
