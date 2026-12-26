@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["gate-format", "contract", "room"]
+
+[profile.release]
+lto = true
