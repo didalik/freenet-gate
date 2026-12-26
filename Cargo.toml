@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["gate-format", "contract", "room", "watcher"]
+members = ["gate-format", "contract", "room", "watcher", "delegate"]
 
 [profile.release]
 lto = true
