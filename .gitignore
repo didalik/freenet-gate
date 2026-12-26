@@ -2,3 +2,4 @@
 Cargo.lock
 watcher-state/
 *trustee-seed*
+/*/build/

@@ -17,12 +17,13 @@
 // emits an `UpdateContractRequest` targeting the Gate contract named in its own `Parameters` (the
 // same wiring pattern Room uses for the Gate it composes against).
 //
-// Caveat (unverified -- no running freenet-core available to confirm against): this delegate
-// trusts `origin.is_none()` as "this came directly from my own local client, not relayed through a
-// web app or another delegate" (see `is_trusted_origin` below). That reading follows from
-// `MessageOrigin`'s own doc comment -- a web app's message is wrapped in `WebApp`, a delegate's in
-// `Delegate` -- but the crate's docs never spell out what a direct, non-web-app client connection
-// produces. Confirm this against a real node before trusting it with a production key.
+// This delegate trusts `origin.is_none()` as "this came directly from my own local client, not
+// relayed through a web app or another delegate" (see `is_trusted_origin` below). Confirmed
+// against a real local freenet-core 1.0.0 node, not just inferred from `MessageOrigin`'s doc
+// comment: a direct `freenet_stdlib::client_api::regular::WebApi` connection sending
+// `DelegateRequest::ApplicationMessages` produced `origin: None` on the delegate side, and
+// `ProvisionTrustee`/`AdmitPayment` sent that way were both accepted (not the "untrusted origin"
+// reply `process()` returns otherwise).
 //
 // Almost none of this is testable by calling `process()` directly: `DelegateCtx`'s secret/context
 // methods are host-import calls that only exist under `target_family = "wasm"` and stub to
@@ -67,9 +68,9 @@ fn gate_id(parameters: &Parameters<'static>) -> Option<ContractInstanceId> {
     Some(ContractInstanceId::new(bytes))
 }
 
-/// See this file's header: unverified against a real node, but the only reading `MessageOrigin`'s
-/// own doc comment supports -- a web app's message is wrapped in `WebApp`, a delegate's in
-/// `Delegate`, leaving `None` for a message with neither, i.e. a direct client connection.
+/// See this file's header: confirmed against a real node, not just inferred from
+/// `MessageOrigin`'s doc comment (a web app's message is wrapped in `WebApp`, a delegate's in
+/// `Delegate`, leaving `None` for a direct client connection).
 fn is_trusted_origin(origin: &Option<MessageOrigin>) -> bool {
     origin.is_none()
 }

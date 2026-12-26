@@ -30,7 +30,7 @@ use std::time::Duration;
 use clap::Parser;
 use ed25519_dalek::{Signer, SigningKey};
 use freenet_gate_delegate::Request as DelegateRequestPayload;
-use freenet_stdlib::client_api::{ClientRequest, DelegateRequest, HostResponse, WebApi};
+use freenet_stdlib::client_api::{ClientRequest, ContractRequest, DelegateRequest, HostResponse, WebApi};
 use freenet_stdlib::prelude::*;
 use gate_format::{canonical_bytes, parse_records, record_id, Record};
 use serde::Deserialize;
@@ -88,49 +88,86 @@ struct Args {
     /// The Gate contract's base58 ContractInstanceId -- also the delegate's own Parameters.
     #[arg(long)]
     gate_contract_id: Option<String>,
+
+    /// Base58 code hash of the compiled freenet_gate_contract.wasm (the Gate, not the delegate),
+    /// e.g. via `ContractCode::load_raw("freenet_gate_contract.wasm")?.hash_str()`. Needed to
+    /// re-send the delegate's contract update ourselves -- see this file's header.
+    #[arg(long)]
+    gate_code_hash: Option<String>,
 }
 
 /// Where to reach the already-registered Gate delegate, built once at startup from
-/// --node-ws-url/--delegate-code-hash/--gate-contract-id.
+/// --node-ws-url/--delegate-code-hash/--gate-contract-id/--gate-code-hash.
 struct DelegateTarget {
     node_ws_url: String,
     key: DelegateKey,
     params: Parameters<'static>,
+    gate_key: ContractKey,
 }
 
 fn delegate_target(
     node_ws_url: Option<&str>,
     delegate_code_hash: Option<&str>,
     gate_contract_id: Option<&str>,
+    gate_code_hash: Option<&str>,
+    trustee_pubkey: [u8; 32],
 ) -> Result<Option<DelegateTarget>, String> {
-    match (node_ws_url, delegate_code_hash, gate_contract_id) {
-        (Some(node_ws_url), Some(code_hash), Some(gate_contract_id)) => {
+    match (node_ws_url, delegate_code_hash, gate_contract_id, gate_code_hash) {
+        (Some(node_ws_url), Some(code_hash), Some(gate_contract_id), Some(gate_code_hash)) => {
             let gate = ContractInstanceId::from_base58(gate_contract_id)
                 .map_err(|e| format!("--gate-contract-id is not valid base58: {e}"))?;
             let params = Parameters::from(gate.as_bytes().to_vec());
             let key = DelegateKey::from_params(code_hash, &params)
                 .map_err(|e| format!("--delegate-code-hash is not valid base58: {e}"))?;
-            Ok(Some(DelegateTarget { node_ws_url: node_ws_url.to_string(), key, params }))
+            // The Gate contract's OWN parameters (the trustee's public key -- see
+            // contract/src/lib.rs), not to be confused with `params` above (the delegate's
+            // parameters, which happen to be the Gate's instance id).
+            let gate_key = ContractKey::from_params(gate_code_hash, Parameters::from(trustee_pubkey.to_vec()))
+                .map_err(|e| format!("--gate-code-hash is not valid base58: {e}"))?;
+            if gate_key.id() != &gate {
+                return Err(format!(
+                    "--gate-code-hash and the trustee key derive a contract id ({}) that does not \
+                     match --gate-contract-id ({gate_contract_id}) -- wrong code hash, or wrong \
+                     --trustee-seed-file for this Gate",
+                    gate_key.id().encode()
+                ));
+            }
+            Ok(Some(DelegateTarget { node_ws_url: node_ws_url.to_string(), key, params, gate_key }))
         }
-        (None, None, None) => Ok(None),
+        (None, None, None, None) => Ok(None),
         _ => Err(
-            "--node-ws-url, --delegate-code-hash, and --gate-contract-id must all be given together, or none of them"
+            "--node-ws-url, --delegate-code-hash, --gate-contract-id, and --gate-code-hash must \
+             all be given together, or none of them"
                 .to_string(),
         ),
     }
 }
 
-fn delegate_target_from_args(args: &Args) -> Option<DelegateTarget> {
-    delegate_target(args.node_ws_url.as_deref(), args.delegate_code_hash.as_deref(), args.gate_contract_id.as_deref())
-        .unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        })
+fn delegate_target_from_args(args: &Args, trustee_pubkey: [u8; 32]) -> Option<DelegateTarget> {
+    delegate_target(
+        args.node_ws_url.as_deref(),
+        args.delegate_code_hash.as_deref(),
+        args.gate_contract_id.as_deref(),
+        args.gate_code_hash.as_deref(),
+        trustee_pubkey,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    })
 }
 
 /// Sends one AdmitPayment request to the Gate delegate over Freenet's client WebSocket API and
 /// returns its reply. The delegate must already be registered with the node -- this does not do
 /// that (a one-time operator step, not part of the per-payment loop).
+///
+/// Confirmed against a real local freenet-core 1.0.0 node (not assumed): the node does NOT itself
+/// apply the `UpdateContractRequest` a delegate emits in response to a client's `ApplicationMessages`
+/// call -- it only echoes it back to the calling client as part of the `DelegateResponse`. The
+/// contract's live state stayed unchanged, even after several seconds with the connection held
+/// open, until this function itself re-sent that update as its own `ContractOp::Update` on the
+/// same connection, at which point the Gate contract's real state updated. So this function does
+/// both steps on purpose, not just the AdmitPayment call.
 async fn send_admit_payment(
     target: &DelegateTarget,
     request: &DelegateRequestPayload,
@@ -152,12 +189,25 @@ async fn send_admit_payment(
     let HostResponse::DelegateResponse { values, .. } = response else {
         return Err(format!("unexpected host response to DelegateOp: {response:?}").into());
     };
+    let mut reply = None;
+    let mut update = None;
     for value in values {
-        if let OutboundDelegateMsg::ApplicationMessage(app_msg) = value {
-            return Ok(serde_json::from_slice(&app_msg.payload)?);
+        match value {
+            OutboundDelegateMsg::ApplicationMessage(app_msg) => {
+                reply = Some(serde_json::from_slice(&app_msg.payload)?);
+            }
+            OutboundDelegateMsg::UpdateContractRequest(req) => update = Some(req.update),
+            _ => {}
         }
     }
-    Err("delegate sent no ApplicationMessage reply".into())
+    if let Some(data) = update {
+        client.send(ClientRequest::ContractOp(ContractRequest::Update { key: target.gate_key, data })).await?;
+        match client.recv().await {
+            Ok(_) => {}
+            Err(e) => eprintln!("delegate signed the record, but re-sending its contract update failed: {e}"),
+        }
+    }
+    reply.ok_or_else(|| "delegate sent no ApplicationMessage reply".into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -354,7 +404,7 @@ fn main() {
     let args = Args::parse();
     let state = State::new(&args.state_dir).expect("could not create --state-dir");
     let trustee = load_trustee_key(&args.trustee_seed_file);
-    let delegate = delegate_target_from_args(&args);
+    let delegate = delegate_target_from_args(&args, trustee.verifying_key().to_bytes());
     let runtime = tokio::runtime::Runtime::new().expect("could not start the tokio runtime");
 
     loop {
@@ -444,42 +494,98 @@ mod tests {
         ContractInstanceId::new([9u8; 32]).encode()
     }
 
-    #[test]
-    fn delegate_target_is_none_when_nothing_is_configured() {
-        assert!(delegate_target(None, None, None).unwrap().is_none());
+    /// A self-consistent (gate_code_hash, trustee_pubkey, gate_contract_id) fixture: the id is
+    /// derived from the other two via the real `ContractKey::from_params`, exactly as a real
+    /// Gate's instance id is derived, so `delegate_target`'s cross-check accepts it.
+    fn consistent_gate_fixture() -> (String, [u8; 32], String) {
+        let gate_code_hash = some_base58_32_bytes();
+        let trustee_pubkey = [7u8; 32];
+        let gate_contract_id =
+            ContractKey::from_params(gate_code_hash.clone(), Parameters::from(trustee_pubkey.to_vec()))
+                .unwrap()
+                .id()
+                .encode();
+        (gate_code_hash, trustee_pubkey, gate_contract_id)
     }
 
     #[test]
-    fn delegate_target_requires_all_three_flags_together() {
+    fn delegate_target_is_none_when_nothing_is_configured() {
+        assert!(delegate_target(None, None, None, None, [0u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn delegate_target_requires_all_four_flags_together() {
         let gate_id = some_base58_32_bytes();
-        assert!(delegate_target(Some("ws://x"), None, None).is_err());
-        assert!(delegate_target(Some("ws://x"), Some(&gate_id), None).is_err());
-        assert!(delegate_target(None, Some(&gate_id), Some(&gate_id)).is_err());
+        assert!(delegate_target(Some("ws://x"), None, None, None, [0u8; 32]).is_err());
+        assert!(delegate_target(Some("ws://x"), Some(&gate_id), None, None, [0u8; 32]).is_err());
+        assert!(delegate_target(Some("ws://x"), Some(&gate_id), Some(&gate_id), None, [0u8; 32]).is_err());
+        assert!(delegate_target(None, Some(&gate_id), Some(&gate_id), Some(&gate_id), [0u8; 32]).is_err());
     }
 
     #[test]
     fn delegate_target_rejects_malformed_base58() {
-        let gate_id = some_base58_32_bytes();
-        assert!(delegate_target(Some("ws://x"), Some(&gate_id), Some("not base58 at all!")).is_err());
-        assert!(delegate_target(Some("ws://x"), Some("not base58 at all!"), Some(&gate_id)).is_err());
+        let (gate_code_hash, trustee_pubkey, gate_id) = consistent_gate_fixture();
+        assert!(delegate_target(
+            Some("ws://x"),
+            Some(&gate_id),
+            Some("not base58 at all!"),
+            Some(&gate_code_hash),
+            trustee_pubkey
+        )
+        .is_err());
+        assert!(delegate_target(
+            Some("ws://x"),
+            Some("not base58 at all!"),
+            Some(&gate_id),
+            Some(&gate_code_hash),
+            trustee_pubkey
+        )
+        .is_err());
+        assert!(delegate_target(
+            Some("ws://x"),
+            Some(&gate_id),
+            Some(&gate_id),
+            Some("not base58 at all!"),
+            trustee_pubkey
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn delegate_target_rejects_a_gate_code_hash_or_trustee_key_that_does_not_match_the_contract_id() {
+        let (gate_code_hash, _trustee_pubkey, gate_id) = consistent_gate_fixture();
+        let code_hash = some_base58_32_bytes();
+        let wrong_pubkey = [8u8; 32];
+        assert!(delegate_target(Some("ws://x"), Some(&code_hash), Some(&gate_id), Some(&gate_code_hash), wrong_pubkey)
+            .is_err());
     }
 
     #[test]
     fn delegate_target_builds_from_valid_flags() {
         let code_hash = some_base58_32_bytes();
-        let gate_id = some_base58_32_bytes();
-        let target = delegate_target(Some("ws://127.0.0.1:1234"), Some(&code_hash), Some(&gate_id))
-            .unwrap()
-            .expect("all three flags were given");
+        let (gate_code_hash, trustee_pubkey, gate_id) = consistent_gate_fixture();
+        let target = delegate_target(
+            Some("ws://127.0.0.1:1234"),
+            Some(&code_hash),
+            Some(&gate_id),
+            Some(&gate_code_hash),
+            trustee_pubkey,
+        )
+        .unwrap()
+        .expect("all four flags were given");
         assert_eq!(target.node_ws_url, "ws://127.0.0.1:1234");
-        assert_eq!(target.params.as_ref(), [9u8; 32]);
+        assert_eq!(target.params.as_ref(), ContractInstanceId::from_base58(&gate_id).unwrap().as_bytes());
+        assert_eq!(target.gate_key.encoded_contract_id(), gate_id);
     }
 
     // Exercises the real wire path (bincode framing over a WebSocket, via the real `WebApi`)
     // end to end, against a throwaway mock server -- the same technique freenet-stdlib's own
     // `client_api::regular` tests use for the same reason: there is no running freenet-core node
     // in this environment to test against for real, but the framing/encoding is real, not
-    // hand-waved.
+    // hand-waved. Two round trips are exercised, matching what a real local freenet-core 1.0.0
+    // node actually required (confirmed live, not assumed -- see `send_admit_payment`'s doc
+    // comment): the DelegateOp::ApplicationMessages call, then this function's own follow-up
+    // ContractOp::Update re-sending the delegate's UpdateContractRequest.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn send_admit_payment_round_trips_over_a_real_websocket() {
         use futures_util::{SinkExt, StreamExt};
@@ -489,16 +595,19 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let gate_id = some_base58_32_bytes();
+        let (gate_code_hash, trustee_pubkey, gate_id) = consistent_gate_fixture();
         let code_hash = some_base58_32_bytes();
         let target = delegate_target(
             Some(&format!("ws://127.0.0.1:{port}/")),
             Some(&code_hash),
             Some(&gate_id),
+            Some(&gate_code_hash),
+            trustee_pubkey,
         )
         .unwrap()
         .unwrap();
         let expected_key = target.key.clone();
+        let expected_gate_key = target.gate_key;
 
         let record = Record {
             applicant_pk: "GAPPLICANT".into(),
@@ -508,6 +617,8 @@ mod tests {
             sig: "aa".repeat(64),
         };
         let reply_record = record.clone();
+        let update_delta = StateDelta::from(canonical_bytes(vec![record.clone()]));
+        let expected_delta = update_delta.clone();
 
         let server = tokio::spawn(async move {
             let (tcp_stream, _) = listener.accept().await.unwrap();
@@ -544,11 +655,30 @@ mod tests {
             // `HostResponse` -- confirmed from freenet-stdlib's own client_api.rs.
             let host_result: Result<HostResponse, freenet_stdlib::client_api::ClientError> =
                 Ok(HostResponse::DelegateResponse {
-                    key,
-                    values: vec![OutboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(
-                        reply_payload,
-                    ))],
+                    key: key.clone(),
+                    values: vec![
+                        OutboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(reply_payload)),
+                        OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest::new(
+                            *expected_gate_key.id(),
+                            UpdateData::Delta(update_delta),
+                        )),
+                    ],
                 });
+            let bytes = bincode::serialize(&host_result).unwrap();
+            stream.send(Message::Binary(bytes.into())).await.unwrap();
+
+            // The follow-up ContractOp::Update this function must send on its own.
+            let msg = stream.next().await.unwrap().unwrap();
+            let Message::Binary(bytes) = msg else { panic!("expected a binary frame") };
+            let request: ClientRequest = bincode::deserialize(&bytes).unwrap();
+            let ClientRequest::ContractOp(ContractRequest::Update { key: update_key, data }) = request else {
+                panic!("expected a ContractOp::Update request")
+            };
+            assert_eq!(update_key, expected_gate_key);
+            assert_eq!(data, UpdateData::Delta(expected_delta));
+
+            let host_result: Result<HostResponse, freenet_stdlib::client_api::ClientError> =
+                Ok(HostResponse::Ok);
             let bytes = bincode::serialize(&host_result).unwrap();
             stream.send(Message::Binary(bytes.into())).await.unwrap();
         });

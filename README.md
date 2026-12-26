@@ -83,6 +83,23 @@ target/wasm32-unknown-unknown/release/freenet_gate_delegate.wasm
 
 To work on a single crate, pass `-p`, e.g. `cargo test -p freenet-room-contract`.
 
+### Deploying to a real node
+
+`contract/freenet.toml` and `delegate/freenet.toml` are `fdev`'s packaging config (`cargo install
+freenet fdev` to get both the node and the dev tool). From each crate's own directory:
+
+```sh
+fdev build --package-type contract                      # or --package-type delegate
+fdev publish --code build/freenet/<name> --parameters <params-file> contract --state <state-file>
+# or:                                                     ... delegate
+```
+
+This is the exact recipe used to verify this repo end to end against a real `freenet local` node
+(freenet-core 1.0.0) -- see "Publishing to the delegate" under "Watcher" above for what that
+confirmed. The Gate's parameters file is the trustee's raw 32-byte Ed25519 public key; the
+delegate's parameters file is the published Gate's raw 32-byte `ContractInstanceId`
+(`fdev publish`'s own output prints the instance id after publishing a contract).
+
 ## Parameters
 
 The Gate/Room contracts and the delegate all take their composition wiring as `Parameters` (fixed
@@ -126,7 +143,7 @@ testnet account), and the Record it signed was independently confirmed `Valid` b
 
 ### Publishing to the delegate
 
-Add three more flags and the watcher also sends each newly admitted payment, live, to an
+Add four more flags and the watcher also sends each newly admitted payment, live, to an
 already-registered `GateDelegate` as an `AdmitPayment` request over Freenet's client WebSocket API
 (`freenet_stdlib::client_api::regular::WebApi`) -- in addition to, not instead of, the local
 `records.json` write above, which stays as the always-on audit trail:
@@ -135,24 +152,54 @@ already-registered `GateDelegate` as an `AdmitPayment` request over Freenet's cl
 cargo run -p freenet-gate-watcher -- \
   --collection-account GCOLLECTOR... \
   --trustee-seed-file trustee-seed.hex \
-  --node-ws-url ws://127.0.0.1:50509/... \
-  --delegate-code-hash <base58, from the compiled freenet_gate_delegate.wasm's code hash> \
-  --gate-contract-id <base58 ContractInstanceId of the deployed Gate> \
+  --node-ws-url ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native \
+  --delegate-code-hash <base58, from `fdev build --package-type delegate`'s reported code hash> \
+  --gate-contract-id <base58 ContractInstanceId of the deployed Gate, from `fdev publish ... contract`> \
+  --gate-code-hash <base58, from `fdev build --package-type contract`'s reported code hash> \
   --once
 ```
 
-All three delegate flags must be given together, or not at all. `--node-ws-url` takes the
-operator's exact URL with no default and no assumed path: `freenet-stdlib`'s own `WebApi` accepts
-any already-connected WebSocket, so it says nothing about the real path a freenet-core node's
-client API listens on, and there is no running node in this environment to confirm one against.
-A delegate publish failure is logged and the poll continues -- the local write already succeeded,
-so this is a best-effort second channel, not a replacement for it. The wire-level send/receive
-path (bincode framing over the real `WebApi`, per `freenet-stdlib`'s own documented wire format)
-is tested against a throwaway mock WebSocket server in `watcher/src/main.rs`'s test suite, the same
-technique `freenet-stdlib`'s own tests use, for the same reason: no real freenet-core node to test
-against here. This has **not** been run against a real node -- see "Known limitations". Getting
-the delegate registered with a node in the first place (`DelegateRequest::RegisterDelegate`) is a
-one-time operator step this watcher does not perform; it assumes the delegate is already installed.
+All four delegate flags must be given together, or not at all; `--gate-code-hash` plus the
+trustee's own public key (already loaded from `--trustee-seed-file`) must derive the exact
+`--gate-contract-id` given, or the watcher refuses to start (a wrong code hash or the wrong
+trustee seed for this Gate is caught at startup, not after wasting a live payment). A delegate
+publish failure is logged and the poll continues -- the local write already succeeded, so this is
+a best-effort second channel, not a replacement for it.
+
+**This has been run against a real local `freenet local` node (freenet-core 1.0.0), not just
+mocked.** Concretely verified, not assumed:
+
+- The client WS URL is `ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native` on a
+  default local node (`freenet local`'s own startup log: "HTTP client API listening on
+  127.0.0.1:7509"; the path/query come from `fdev`'s own `--node-url` doc comment). `--node-ws-url`
+  still has no hardcoded default in the watcher, since a real deployment's node may bind elsewhere
+  (`--ws-api-port`/`--ws-api-address`), but the shape above is confirmed, not guessed.
+- `DelegateKey::from_params(delegate_code_hash, params)` -- what the watcher computes locally --
+  produces *exactly* the same key `fdev publish ... delegate` registers on the node (bit-for-bit
+  compared).
+- A live `ProvisionTrustee` then `AdmitPayment` round trip against the registered delegate returned
+  exactly `Response::Provisioned` then `Response::Admitted { record }`, and that `record` matched
+  what the delegate's own unit tests predict.
+- **Important correction found by this live test, now fixed:** the node does *not* itself apply
+  the `UpdateContractRequest` a delegate emits in response to a client's `ApplicationMessages`
+  call -- it only echoes it back to the calling client as part of the `DelegateResponse`. The
+  Gate contract's live state (read back with `fdev execute get`) stayed unchanged even after
+  several seconds with the connection held open. Confirmed in `freenet-core` 1.0.0's own source
+  (`contract.rs`): a notification-driven delegate run applies `UpdateContractRequest`s itself, but
+  a client-`ApplicationMessages`-driven run just returns them to the caller. So `send_admit_payment`
+  does a second round trip on the same connection: it re-sends the delegate's returned update as
+  its own `ClientRequest::ContractOp(ContractRequest::Update { key, data })`, using the Gate's own
+  `ContractKey` (derived from `--gate-code-hash` and the trustee's public key, *not* the delegate's
+  parameters). Verified end to end: after this fix, `fdev execute get` on the Gate contract shows
+  the signed record in its live state.
+- The wire-level send/receive path (bincode framing over the real `WebApi`) is also covered by a
+  mock-WebSocket-server test in `watcher/src/main.rs`'s test suite, simulating both round trips.
+
+Getting the delegate registered with a node, and the Gate contract published, are one-time
+operator steps this watcher does not perform (`fdev publish --code <wasm> --parameters <params>
+delegate` / `... contract --state <state>`); it assumes both are already installed. The Gate
+contract's own parameters are the trustee's raw 32-byte Ed25519 public key (see `contract/`'s
+header); the delegate's parameters are the Gate's `ContractInstanceId` bytes.
 
 ## Delegate
 
@@ -171,8 +218,8 @@ outside Freenet, so something off-network still has to poll Horizon. The watcher
 Horizon exactly as it does on its own, but can additionally send this delegate an `AdmitPayment`
 request (as a Freenet client `ApplicationMessage`, over the client WebSocket API) and let the
 delegate do the signing and publishing instead -- see "Publishing to the delegate" under
-"Watcher" above. That send-side wiring exists now; it has not been exercised against a real
-freenet-core node -- see "Known limitations".
+"Watcher" above. That send-side wiring has been run against a real local `freenet local` node and
+does successfully get the signed record into the Gate contract's live state.
 
 Two requests, both JSON-encoded `ApplicationMessage` payloads (see `delegate/src/lib.rs::Request`):
 
@@ -181,8 +228,8 @@ Two requests, both JSON-encoded `ApplicationMessage` payloads (see `delegate/src
 - `AdmitPayment { applicant_pk, stellar_tx_hash, amount, timestamp }` -- signs and publishes.
   Trusts the caller's claim that the payment is real (the watcher already verified it against
   Horizon); this delegate does not re-verify it, which is why only a request with `origin: None`
-  (read as "came directly from my own local client," not relayed through a web app or another
-  delegate -- see the caveat below) is honored.
+  (confirmed, not just inferred, to mean "came directly from my own local client," not relayed
+  through a web app or another delegate -- see below) is honored.
 
 **Almost none of this is testable by calling `process()` directly.** `DelegateCtx`'s secret/context
 methods are host-import calls that only exist under `target_family = "wasm"` and stub to
@@ -191,31 +238,27 @@ methods are host-import calls that only exist under `target_family = "wasm"` and
 decision logic lives in two plain functions, `handle_provision`/`handle_admit`, which take "what
 the secret store currently holds" as an ordinary argument instead of a live `ctx`; those are what
 the unit tests exercise (including a cross-check of the signed `Record` against the real
-`GateContract::validate_state`), and `process()` itself is a thin, largely-unverified shim between
-them and `ctx`.
+`GateContract::validate_state`), and `process()` itself is a thin shim between them and `ctx` --
+not covered by `cargo test` for the reason above, but exercised live (`ProvisionTrustee` then
+`AdmitPayment`, both via the real compiled WASM on a real local node) in the testing described
+under "Publishing to the delegate" above.
 
-**Unverified caveat:** the "`origin: None` means a direct, trusted client" reading above follows
-from `MessageOrigin`'s own doc comment (a web app's message is wrapped in `WebApp`, a delegate's in
-`Delegate`) but the crate's docs never spell out what a direct, non-web-app connection produces.
-There is no running freenet-core node in this environment to confirm it against. Treat this
-authorization check as a reasonable guess, not a verified security boundary, until it's checked
-against a real node.
+**"`origin: None` means a direct, trusted client" -- confirmed against a real node, not a guess.**
+`MessageOrigin`'s own doc comment only establishes that a web app's message is wrapped in `WebApp`
+and a delegate's in `Delegate`, leaving `None` as the only reading for neither case; a live test
+against a local `freenet local` node confirmed it directly: a raw `WebApi` client's
+`ProvisionTrustee`/`AdmitPayment` requests were both accepted (not met with the "untrusted origin"
+reply `process()` returns otherwise), which is only possible if such a connection really does
+produce `origin: None` on the delegate side.
 
 ## Known limitations (v0 / PoC scope)
 
 These are deliberate, documented shortcuts, not oversights -- see the `// ...` comments in each
 file for the specific rationale:
 
-- **The watcher's delegate-publish path hasn't been run against a real Freenet node.** The code
-  exists (`--node-ws-url`/`--delegate-code-hash`/`--gate-contract-id`, see "Publishing to the
-  delegate" under "Watcher" above) and its wire-level send/receive is tested against a mock
-  WebSocket server, but there is no running freenet-core node in this environment to confirm the
-  real client WS URL/path, a real `DelegateKey`, or the end-to-end result against. The watcher
-  also does not register the delegate with a node (`DelegateRequest::RegisterDelegate`) -- that's
-  assumed to already be done as a separate, one-time operator step.
-- **The delegate's origin-based authorization is unverified** (no running freenet-core node
-  available to confirm what a direct client connection's `origin` actually is) -- see "Delegate"
-  above.
+- **The watcher does not register the delegate or publish the Gate contract itself.** Both are
+  one-time operator steps (`fdev publish ... delegate` / `... contract`) this watcher assumes are
+  already done; see "Publishing to the delegate" under "Watcher" above for the verified recipe.
 - **The delegate never re-verifies a payment.** It trusts whatever sent it `AdmitPayment`
   completely; today that's only ever meant to be the watcher. A production build would want the
   delegate to be the thing deciding trust (e.g. requiring its own signature from the watcher),
