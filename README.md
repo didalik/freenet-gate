@@ -112,6 +112,31 @@ at instantiation, part of the content-addressed key):
 - **Delegate**: also the Gate contract's 32-byte `ContractInstanceId` -- the contract it publishes
   signed `Record`s to.
 
+## Room
+
+Room's whole reason for existing is `validate_state`'s `RelatedContracts` resolution: when a
+message's author isn't yet known to be a Gate member, `validate_state` returns
+`ValidateResult::RequestRelated(vec![gate])` instead of a verdict, and the *node* is responsible
+for fetching the Gate's real live state and re-invoking `validate_state` with it. This has been
+run against a real local `freenet local` node (freenet-core 1.0.0), not just unit-tested in
+isolation, with both the positive and negative case:
+
+- A real Ed25519 keypair, encoded as a genuine Stellar G-address (`stellar_strkey::ed25519::
+  PublicKey`), was admitted to the already-live Gate contract via a normal `ContractOp::Update`
+  (append a trustee-signed `Record`, same as the watcher/delegate path would). A Room message
+  signed by that same key was then sent to the published Room contract. The node resolved the
+  related Gate on its own and the message landed in Room's live state -- confirmed by reading it
+  back with `fdev execute get`.
+- A second real keypair, with a well-formed Stellar address and a correctly signed message, but
+  **never** admitted to the Gate, had its message sent the same way. The node rejected the update
+  (`"invalid outcome state"`) and Room's live state, read back again, was unchanged -- still only
+  the admitted member's message. This confirms the documented "rejects the whole batch, doesn't
+  partially apply it" behavior actually holds on a real node, not just in `validate_state`'s own
+  unit tests.
+
+`room/freenet.toml` is `fdev`'s packaging config for this, the same pattern as `contract/` and
+`delegate/` (see "Deploying to a real node" under "Build & test").
+
 ## Watcher
 
 The watcher is the only part of this project that talks to Stellar. It polls a Horizon instance
