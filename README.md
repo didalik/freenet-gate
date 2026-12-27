@@ -7,6 +7,9 @@ Payment verification itself happens off-network (Stellar); Freenet only stores a
 
 This is exploratory, not production code. See "Known limitations" below before building on it.
 
+**New here? [QUICKSTART.md](QUICKSTART.md) gets you a real local Freenet node gating a chat room
+in about 5 minutes, no Stellar account needed.** The rest of this README is the deeper reference.
+
 ## Why
 
 Freenet has no payment/identity layer of its own; the whitepaper (S6.3) names exactly this pattern
@@ -41,7 +44,8 @@ freenet-gate/
 ├── contract/    the Gate contract (signed admission log)
 ├── room/        the Room contract (gated message board, composes against Gate)
 ├── watcher/     off-network binary: polls Horizon, verifies payments
-└── delegate/    Freenet delegate: holds the trustee secret, signs + publishes Records
+├── delegate/    Freenet delegate: holds the trustee secret, signs + publishes Records
+└── demo/        small CLI (keygen/admit/post/get) QUICKSTART.md uses to drive Gate+Room by hand
 ```
 
 ## Setup
@@ -63,12 +67,12 @@ actually running the watcher needs network access to a Horizon instance.
 From the workspace root (`freenet-gate/`):
 
 ```sh
-cargo test --workspace     # run all unit tests (contracts + delegate + watcher + gate-format)
+cargo test --workspace     # run all unit tests (contracts + delegate + watcher + demo + gate-format)
 cargo check --workspace    # type-check only, fastest
 cargo clippy --workspace --all-targets              # lint
 
-# The Gate/Room contracts and the delegate all compile to wasm32; the watcher is a native
-# binary (it needs real network I/O, which WASM contracts/delegates cannot do) and is excluded:
+# The Gate/Room contracts and the delegate all compile to wasm32; the watcher and demo are native
+# binaries (they need real network I/O, which WASM contracts/delegates cannot do) and are excluded:
 cargo build --release --target wasm32-unknown-unknown \
   -p freenet-gate-contract -p freenet-room-contract -p freenet-gate-delegate
 ```

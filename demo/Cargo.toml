@@ -1,0 +1,25 @@
+[package]
+name = "freenet-gate-demo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "demo"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+freenet-stdlib = { version = "0.12.4", features = ["contract", "net"] }
+gate-format = { path = "../gate-format" }
+hex = "0.4.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stellar-strkey = "1.0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-tungstenite = "0.27"
+
+[dev-dependencies]
+freenet-room-contract = { path = "../room" }
