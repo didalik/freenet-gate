@@ -2,7 +2,7 @@
 
 A proof of concept for using [Freenet](https://freenet.org) contracts as a signed admission log,
 gating access to a second ("composing") contract -- without any platform-level tokenomics.
-Payment verification itself happens off-network (Stellar); Freenet only stores and checks the
+Payment verification itself happens on [Stellar](https://stellar.org); Freenet only stores and checks the
 *proof* that it happened.
 
 This is exploratory, not production code. See "Known limitations" below before building on it.
