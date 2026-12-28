@@ -34,7 +34,7 @@ have to write Rust to try this out):
 git clone https://github.com/didalik/freenet-gate.git
 cd freenet-gate
 cargo build --release -p freenet-gate-demo
-DEMO=./target/release/demo   # used below
+DEMO="$PWD/target/release/demo"   # absolute path: stays valid after the `cd contract`/`cd room` below
 ```
 
 ## 1. Start a local node
