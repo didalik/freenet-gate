@@ -45,9 +45,20 @@ In a separate terminal (it stays running):
 freenet local
 ```
 
+**Over SSH:** a plain foreground `freenet local` dies the moment that SSH session closes or
+drops -- and a command further down that's mid-request when it does will fail with something like
+`WebSocket protocol error: Connection reset without closing handshake`, which has nothing to do
+with Freenet itself. Use `tmux`/`screen`, or detach it outright:
+
+```sh
+nohup freenet local > freenet-local.log 2>&1 < /dev/null &
+disown
+```
+
 Leave it running. It logs `HTTP client API listening on 127.0.0.1:7509` -- that's the client
 WebSocket API every command below talks to. The rest of this quickstart runs in your original
-terminal.
+terminal. If any command below fails with a connection-reset error, check this node is still
+running (`pgrep -fa "freenet local"`) before looking anywhere else.
 
 ```sh
 NODE="ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
