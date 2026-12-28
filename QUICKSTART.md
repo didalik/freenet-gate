@@ -34,7 +34,8 @@ have to write Rust to try this out):
 git clone https://github.com/didalik/freenet-gate.git
 cd freenet-gate
 cargo build --release -p freenet-gate-demo
-DEMO="$PWD/target/release/demo"   # absolute path: stays valid after the `cd contract`/`cd room` below
+WORKDIR="$PWD"                      # absolute: every file path below is $WORKDIR/..., so it
+DEMO="$WORKDIR/target/release/demo" # keeps working no matter which directory `cd` leaves you in
 ```
 
 ## 1. Start a local node
@@ -71,10 +72,10 @@ admitted." Its `Parameters` (fixed at publish time) are the trustee's own public
 holds that key controls who gets admitted.
 
 ```sh
-$DEMO keygen --out trustee-seed.hex
-$DEMO pubkey --seed-file trustee-seed.hex --out trustee-pubkey.bin
+$DEMO keygen --out "$WORKDIR/trustee-seed.hex"
+$DEMO pubkey --seed-file "$WORKDIR/trustee-seed.hex" --out "$WORKDIR/trustee-pubkey.bin"
 
-cd contract
+cd "$WORKDIR/contract"
 fdev build --package-type contract
 ```
 
@@ -88,7 +89,7 @@ Now publish it, with an empty admission log (`[]`) as the initial state:
 
 ```sh
 printf '[]' > /tmp/gate-state.json
-fdev publish --code build/freenet/freenet_gate_contract --parameters ../trustee-pubkey.bin \
+fdev publish --code build/freenet/freenet_gate_contract --parameters "$WORKDIR/trustee-pubkey.bin" \
   contract --state /tmp/gate-state.json
 ```
 
@@ -96,7 +97,6 @@ This prints `Publishing contract <base58 id>`. Copy that id too:
 
 ```sh
 export GATE_ID=<paste the contract id here>
-cd ..
 ```
 
 ## 3. Publish the Room
@@ -106,9 +106,9 @@ A message in Room is only valid if it's signed by its claimed author **and** tha
 really in the related Gate's live state -- checked fresh, every time, never from a cache.
 
 ```sh
-$DEMO id-bytes "$GATE_ID" --out gate-id-bytes.bin
+$DEMO id-bytes "$GATE_ID" --out "$WORKDIR/gate-id-bytes.bin"
 
-cd room
+cd "$WORKDIR/room"
 fdev build --package-type contract
 ```
 
@@ -120,7 +120,7 @@ export ROOM_CODE_HASH=<paste the code hash here>
 
 ```sh
 printf '' > /tmp/room-state.bin   # empty state is valid: no messages yet
-fdev publish --code build/freenet/freenet_room_contract --parameters ../gate-id-bytes.bin \
+fdev publish --code build/freenet/freenet_room_contract --parameters "$WORKDIR/gate-id-bytes.bin" \
   contract --state /tmp/room-state.bin
 ```
 
@@ -128,7 +128,6 @@ Copy the contract id it prints:
 
 ```sh
 export ROOM_ID=<paste the contract id here>
-cd ..
 ```
 
 ## 4. The flashy part
@@ -136,17 +135,17 @@ cd ..
 Generate two identities -- a soon-to-be member, and someone who's never going to be admitted:
 
 ```sh
-$DEMO keygen --out member-seed.hex       # prints its Stellar-style G-address
-$DEMO keygen --out outsider-seed.hex     # ditto
-export MEMBER_ADDR=$($DEMO address member-seed.hex)
-export OUTSIDER_ADDR=$($DEMO address outsider-seed.hex)
+$DEMO keygen --out "$WORKDIR/member-seed.hex"       # prints its Stellar-style G-address
+$DEMO keygen --out "$WORKDIR/outsider-seed.hex"     # ditto
+export MEMBER_ADDR=$($DEMO address "$WORKDIR/member-seed.hex")
+export OUTSIDER_ADDR=$($DEMO address "$WORKDIR/outsider-seed.hex")
 ```
 
 Admit the member to the Gate (the trustee signs a claim; this is the step a real deployment would
 have a `watcher` do automatically after seeing a real payment -- see the README):
 
 ```sh
-$DEMO admit --node-ws-url "$NODE" --trustee-seed-file trustee-seed.hex \
+$DEMO admit --node-ws-url "$NODE" --trustee-seed-file "$WORKDIR/trustee-seed.hex" \
   --gate-code-hash "$GATE_CODE_HASH" --applicant-pk "$MEMBER_ADDR"
 ```
 
@@ -154,7 +153,7 @@ Now have the member post to Room:
 
 ```sh
 $DEMO post --node-ws-url "$NODE" --gate-contract-id "$GATE_ID" \
-  --room-code-hash "$ROOM_CODE_HASH" --signing-key-file member-seed.hex \
+  --room-code-hash "$ROOM_CODE_HASH" --signing-key-file "$WORKDIR/member-seed.hex" \
   --body "hello from a real admitted member"
 ```
 
@@ -168,7 +167,7 @@ And have the outsider try the exact same thing:
 
 ```sh
 $DEMO post --node-ws-url "$NODE" --gate-contract-id "$GATE_ID" \
-  --room-code-hash "$ROOM_CODE_HASH" --signing-key-file outsider-seed.hex \
+  --room-code-hash "$ROOM_CODE_HASH" --signing-key-file "$WORKDIR/outsider-seed.hex" \
   --body "let me in too"
 ```
 
