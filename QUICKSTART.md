@@ -52,9 +52,12 @@ drops -- and a command further down that's mid-request when it does will fail wi
 with Freenet itself. Use `tmux`/`screen`, or detach it outright:
 
 ```sh
-nohup freenet local > freenet-local.log 2>&1 < /dev/null &
-disown
+pgrep -fa "freenet local" || (nohup freenet local > freenet-local.log 2>&1 < /dev/null & disown)
 ```
+
+(the `pgrep` check matters if you've done this before and are coming back to it later -- a second
+`freenet local` while the first is still running fails fast with `Database already open. Cannot
+acquire lock.`, which is harmless but looks alarming in the log; the first one just keeps running)
 
 Leave it running. It logs `HTTP client API listening on 127.0.0.1:7509` -- that's the client
 WebSocket API every command below talks to. The rest of this quickstart runs in your original
